@@ -3,12 +3,11 @@ import Foundation
 /// Reads the quota of the Google account signed in to Antigravity.
 ///
 /// Antigravity meters two pools per model group — a five-hour one and a weekly one — for the
-/// Gemini models and for the Claude and GPT ones it brokers. It exposes them through the same
-/// private Cloud Code API its own language server calls, authenticated with the OAuth token it
-/// leaves at `~/.gemini/jetski-standalone-oauth-token`.
+/// Gemini models and for the Claude and GPT ones it brokers. The running language server supplies
+/// the current account's quota and plan. Older installs also leave an OAuth token at
+/// `~/.gemini/jetski-standalone-oauth-token`, used only when the local server cannot answer.
 ///
-/// Nothing here talks to a service the app is not already entitled to: the token is the user's
-/// own, read from the same file Antigravity wrote it to, and the calls are read-only.
+/// All calls are read-only, and the app never writes Antigravity's credentials.
 struct GoogleAIUsageProvider: UsageProvider {
     /// Everything the provider reaches outside itself for, so tests can drive the whole fetch —
     /// credential file, token refresh, both RPCs — without a network, an installed Antigravity,
@@ -70,15 +69,19 @@ struct GoogleAIUsageProvider: UsageProvider {
     /// refreshed token outlives several cycles. Keyed by path so two Antigravity installs — or two
     /// tests — never share one.
     private actor SessionCache {
-        private var tokens: [String: (token: String, expiry: Date?)] = [:]
+        private var tokens: [String: (credential: GoogleAICredential, token: String, expiry: Date?)] = [:]
         private var clients: [String: [GoogleAIOAuthClient]] = [:]
 
-        func token(forFile path: String) -> (token: String, expiry: Date?)? {
-            tokens[path]
+        func token(forFile path: String, credential: GoogleAICredential) -> (token: String, expiry: Date?)? {
+            guard let cached = tokens[path], cached.credential == credential else {
+                tokens[path] = nil
+                return nil
+            }
+            return (cached.token, cached.expiry)
         }
 
-        func store(token: String, expiry: Date?, forFile path: String) {
-            tokens[path] = (token, expiry)
+        func store(token: String, expiry: Date?, forFile path: String, credential: GoogleAICredential) {
+            tokens[path] = (credential, token, expiry)
         }
 
         func clientList(forBinary path: String) -> [GoogleAIOAuthClient]? {
@@ -100,16 +103,31 @@ struct GoogleAIUsageProvider: UsageProvider {
 
     func fetchUsage(config: ServiceConfig, secrets _: ProviderSecrets) async -> ProviderUsageSnapshot {
         do {
-            let token = try await accessToken()
-            let context = try await codeAssistContext(token: token)
-            let summary = try await quotaSummary(token: token, project: context.project)
-            // The catalogue is a nice-to-have: without it the popover loses its per-model table
-            // and nothing else.
-            let models = try? await rpc(
-                "fetchAvailableModels",
-                token: token,
-                body: ["project": context.project].compactMapValues { $0 }
-            )
+            let summary: Data
+            let planName: String?
+            let models: Data?
+            // Signing out removes the legacy token file; newer Antigravity logins need not
+            // recreate it. The running server already owns the current authenticated session.
+            if let local = await localUsage() {
+                summary = local.summary
+                planName = local.planName
+                models = local.models
+            } else {
+                let token = try await accessToken()
+                let context = try await codeAssistContext(token: token)
+                summary = try await rpc(
+                    "retrieveUserQuotaSummary",
+                    token: token,
+                    body: ["project": context.project].compactMapValues { $0 }
+                )
+                planName = context.planName
+                // The catalogue is optional: failure only removes the per-model table.
+                models = try? await rpc(
+                    "fetchAvailableModels",
+                    token: token,
+                    body: ["project": context.project].compactMapValues { $0 }
+                )
+            }
             let usages = try GoogleAIQuotaParser.summary(from: summary).usages
             guard !usages.isEmpty else {
                 return failure(config: config, state: .unavailable, message: "Google AI reported no quota windows")
@@ -119,11 +137,11 @@ struct GoogleAIUsageProvider: UsageProvider {
                 id: config.id,
                 serviceName: config.displayName,
                 providerTitle: config.providerKind.title,
-                planName: context.planName,
+                planName: planName,
                 usages: usages,
                 detail: GoogleAIUsageDetail.make(summary: summary, models: models, usages: usages),
                 state: .ready,
-                statusMessage: context.planName ?? "Antigravity",
+                statusMessage: planName ?? "Antigravity",
                 updatedAt: environment.now()
             )
         } catch let error as GoogleAIError {
@@ -165,7 +183,7 @@ struct GoogleAIUsageProvider: UsageProvider {
         }
 
         let path = environment.credentialFileURL.path
-        if let cached = await Self.sessions.token(forFile: path),
+        if let cached = await Self.sessions.token(forFile: path, credential: credential),
            let expiry = cached.expiry,
            expiry.timeIntervalSince(now) > 60 {
             return cached.token
@@ -183,7 +201,9 @@ struct GoogleAIUsageProvider: UsageProvider {
         // pairing them, so the only way to find the one Google will accept is to offer them.
         for client in clients {
             if let refreshed = try? await refresh(credential: credential, client: client) {
-                await Self.sessions.store(token: refreshed.token, expiry: refreshed.expiry, forFile: path)
+                await Self.sessions.store(
+                    token: refreshed.token, expiry: refreshed.expiry, forFile: path, credential: credential
+                )
                 return refreshed.token
             }
         }
@@ -244,7 +264,7 @@ struct GoogleAIUsageProvider: UsageProvider {
             .joined(separator: "&")
     }
 
-    // MARK: - Cloud Code
+    // MARK: - Local session
 
     /// The quota summary, from the local language server when it is there.
     ///
@@ -254,42 +274,47 @@ struct GoogleAIUsageProvider: UsageProvider {
     /// IDE's Models & Usage page shows a third group because it asks the local server, so we do too.
     ///
     /// A local server that is not running — or that has moved — only costs the Argon row.
-    private func quotaSummary(token: String, project: String?) async throws -> Data {
-        if let local = await localSummary() {
-            return local
-        }
-        return try await rpc(
-            "retrieveUserQuotaSummary",
-            token: token,
-            body: ["project": project].compactMapValues { $0 }
-        )
-    }
-
-    private func localSummary() async -> Data? {
+    private func localUsage() async -> (summary: Data, planName: String?, models: Data?)? {
         guard let session = environment.localSession() else {
             return nil
         }
         // The command line only carries `--https_server_port 0`, so which of the listening ports
         // speaks HTTPS is not written down anywhere; ask them in turn.
         for port in session.ports {
-            guard let url = URL(string: "https://127.0.0.1:\(port)\(AntigravityLocalQuota.path)") else {
-                continue
-            }
-            var request = URLRequest(url: url)
-            request.httpMethod = "POST"
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.setValue(session.csrfToken, forHTTPHeaderField: "X-Codeium-Csrf-Token")
-            request.httpBody = Data(#"{"forceRefresh":true}"#.utf8)
-
-            guard let (data, response) = try? await environment.sendLocal(request),
-                  response.statusCode == 200,
+            guard let data = await localRPC(
+                path: AntigravityLocalQuota.path,
+                port: port, csrfToken: session.csrfToken,
+                body: Data(#"{"forceRefresh":true}"#.utf8)
+            ),
                   let unwrapped = AntigravityLocalQuota.unwrapped(data) else {
                 continue
             }
-            return unwrapped
+            let statusData = await localRPC(
+                path: AntigravityLocalQuota.userStatusPath,
+                port: port, csrfToken: session.csrfToken
+            )
+            let status = statusData.flatMap(AntigravityLocalQuota.userStatus(from:))
+            return (unwrapped, status?.planName, status?.models)
         }
         return nil
     }
+
+    private func localRPC(path: String, port: Int, csrfToken: String, body: Data = Data("{}".utf8)) async -> Data? {
+        guard let url = URL(string: "https://127.0.0.1:\(port)\(path)") else {
+            return nil
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(csrfToken, forHTTPHeaderField: "X-Codeium-Csrf-Token")
+        request.httpBody = body
+        guard let (data, response) = try? await environment.sendLocal(request), response.statusCode == 200 else {
+            return nil
+        }
+        return data
+    }
+
+    // MARK: - Cloud Code fallback
 
     /// Which plan the account is on, and which project the quota calls want. Both calls need the
     /// project, so a failure here is not something the rest can shrug off.

@@ -11,6 +11,7 @@ import Foundation
 enum AntigravityLocalQuota {
     /// 语言服务器自己的 HTTP 服务路径。它同时给界面提供同一份数据。
     static let path = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
+    static let userStatusPath = "/exa.language_server_pb.LanguageServerService/GetUserStatus"
 
     struct Session: Equatable, Sendable {
         /// 请求要带 `X-Codeium-Csrf-Token`，否则一律 401，值就在进程命令行里。
@@ -63,6 +64,34 @@ enum AntigravityLocalQuota {
             return nil
         }
         return try? JSONSerialization.data(withJSONObject: payload)
+    }
+
+    /// Keep plan and model data on the same local account as the quota, without reading its tokens.
+    static func userStatus(from data: Data) -> (planName: String?, models: Data?)? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let status = root["userStatus"] as? [String: Any] else {
+            return nil
+        }
+        let tier = (status["userTier"] as? [String: Any])?["name"] as? String
+        let plan = ((status["planStatus"] as? [String: Any])?["planInfo"] as? [String: Any])?["planName"] as? String
+        let planName = [tier, plan].compactMap { $0 }.first { !$0.isEmpty }
+
+        let config = status["cascadeModelConfigData"] as? [String: Any]
+        let entries = config?["clientModelConfigs"] as? [[String: Any]] ?? []
+        var models: [String: Any] = [:]
+        for entry in entries {
+            guard let id = entry["modelId"] as? String, !id.isEmpty,
+                  let label = entry["label"] as? String, !label.isEmpty,
+                  var quota = entry["quotaInfo"] as? [String: Any] else {
+                continue
+            }
+            // GetUserStatus uses protobuf JSON: an omitted numeric fraction means zero left.
+            if quota["remainingFraction"] == nil {
+                quota["remainingFraction"] = 0
+            }
+            models[id] = ["displayName": label, "quotaInfo": quota]
+        }
+        return (planName, try? JSONSerialization.data(withJSONObject: ["models": models]))
     }
 
     // MARK: - 找到它

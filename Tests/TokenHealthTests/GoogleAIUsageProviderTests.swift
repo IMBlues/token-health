@@ -122,6 +122,22 @@ struct GoogleAIUsageProviderTests {
         """#
     }
 
+    private var localUserStatus: Data {
+        Data(#"""
+        {"userStatus":{
+          "userTier":{"name":"Google AI Pro"},
+          "planStatus":{"planInfo":{"planName":"Pro"}},
+          "cascadeModelConfigData":{"clientModelConfigs":[
+            {"modelId":"gemini-4-argon-high","label":"Gemini 4 Argon (High)",
+             "quotaInfo":{"resetTime":"2026-10-23T06:38:56Z"}},
+            {"modelId":"claude-opus-5-5-high","label":"Claude Opus 5.5 (High)",
+             "quotaInfo":{"remainingFraction":0.2,"resetTime":"2026-10-16T12:16:27Z"}},
+            {"modelId":"internal","label":"Internal"}
+          ]}
+        }}
+        """#.utf8)
+    }
+
     /// A token file plus an Antigravity binary carrying the two ids and two secrets, and a
     /// transport that accepts only the real pairing.
     ///
@@ -133,7 +149,8 @@ struct GoogleAIUsageProviderTests {
         expiry: String = "2026-10-16T15:52:07.431752+08:00",
         now: Date? = ISO8601DateFormatter().date(from: "2026-10-16T07:00:00Z"),
         acceptClients: [(clientID: String, secret: String, accessToken: String)] = [],
-        localSummary: Data? = nil
+        localSummary: Data? = nil,
+        localStatus: Data? = nil
     ) async throws -> (provider: GoogleAIUsageProvider, transport: StubTransport, credentialURL: URL) {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("google-ai-\(UUID().uuidString)")
@@ -175,15 +192,18 @@ struct GoogleAIUsageProviderTests {
                     ? nil
                     : AntigravityLocalQuota.Session(csrfToken: "csrf", ports: [1234])
             },
-            sendLocal: { _ in
-                guard let localSummary else {
-                    throw GoogleAIError.transport("no local language server")
+            sendLocal: { request in
+                let data: Data?
+                switch request.url?.lastPathComponent {
+                case "RetrieveUserQuotaSummary": data = localSummary
+                case "GetUserStatus": data = localStatus
+                default: data = nil
                 }
                 return (
-                    localSummary,
+                    data ?? Data(),
                     HTTPURLResponse(
                         url: URL(string: "https://127.0.0.1:1234")!,
-                        statusCode: 200, httpVersion: nil, headerFields: nil
+                        statusCode: data == nil ? 404 : 200, httpVersion: nil, headerFields: nil
                     )!
                 )
             },
@@ -223,6 +243,60 @@ struct GoogleAIUsageProviderTests {
         // The renewal has to land before the first RPC: every later call carries the new token.
         #expect(calls.contains { $0.url == tokenEndpoint })
         #expect(calls.allSatisfy { $0.url == tokenEndpoint || $0.bearer == "Bearer ya29.renewed" })
+    }
+
+    @Test
+    func anUnchangedCredentialReusesItsRefreshedToken() async throws {
+        let harness = try await makeHarness(
+            expiry: "2020-01-01T00:00:00Z",
+            acceptClients: [(
+                clientID: GoogleAIFixtureCredentials.clientIDOne,
+                secret: GoogleAIFixtureCredentials.secretOne,
+                accessToken: "ya29.renewed"
+            )]
+        )
+
+        _ = await harness.provider.fetchUsage(config: config, secrets: .empty)
+        let firstCalls = await harness.transport.calls
+        let snapshot = await harness.provider.fetchUsage(config: config, secrets: .empty)
+        let secondCalls = await harness.transport.calls.dropFirst(firstCalls.count)
+
+        #expect(snapshot.state == .ready)
+        #expect(!secondCalls.contains { $0.url == tokenEndpoint })
+        #expect(secondCalls.allSatisfy { $0.bearer == "Bearer ya29.renewed" })
+    }
+
+    @Test
+    func switchingAccountsInvalidatesThePreviouslyRefreshedToken() async throws {
+        let harness = try await makeHarness(
+            expiry: "2020-01-01T00:00:00Z",
+            acceptClients: [(
+                clientID: GoogleAIFixtureCredentials.clientIDOne,
+                secret: GoogleAIFixtureCredentials.secretOne,
+                accessToken: "ya29.account-a"
+            )]
+        )
+        _ = await harness.provider.fetchUsage(config: config, secrets: .empty)
+
+        for account in ["account-b", "account-a-returned"] {
+            try Data(#"""
+            {"token":{"access_token":"ya29.expired-\#(account)",
+              "refresh_token":"1//\#(account)","expiry":"2020-01-01T00:00:00Z"}}
+            """#.utf8).write(to: harness.credentialURL)
+            await harness.transport.accept(
+                clientID: GoogleAIFixtureCredentials.clientIDOne,
+                secret: GoogleAIFixtureCredentials.secretOne,
+                accessToken: "ya29.\(account)"
+            )
+            let previousCount = await harness.transport.calls.count
+
+            let snapshot = await harness.provider.fetchUsage(config: config, secrets: .empty)
+            let calls = await harness.transport.calls.dropFirst(previousCount)
+
+            #expect(snapshot.state == .ready)
+            #expect(calls.contains { $0.url == tokenEndpoint })
+            #expect(calls.allSatisfy { $0.url == tokenEndpoint || $0.bearer == "Bearer ya29.\(account)" })
+        }
     }
 
     @Test
@@ -327,6 +401,18 @@ struct GoogleAIUsageProviderTests {
 
     // MARK: - the snapshot the fetch path builds
 
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["TOKEN_HEALTH_LIVE_GOOGLE_AI"] == "1"))
+    func readsLiveAntigravityQuota() async throws {
+        let snapshot = await GoogleAIUsageProvider().fetchUsage(config: config, secrets: .empty)
+
+        #expect(snapshot.state == .ready, "Live Google AI status: \(snapshot.statusMessage)")
+        #expect(!snapshot.usages.isEmpty)
+        #expect(snapshot.planName != nil)
+        #expect(snapshot.detail?.headline.isEmpty == false)
+        #expect(snapshot.detail?.tables.isEmpty == false)
+        print("Google AI live: plan=\(snapshot.planName ?? "nil"), windows=\(snapshot.usages.count), modelRows=\(snapshot.detail?.tables.first?.rows.count ?? 0)")
+    }
+
     @Test
     func theLiveProviderTalksToTheDailyHost() {
         // The two hosts are not interchangeable, and this is the whole of a reported bug where the
@@ -368,6 +454,70 @@ struct GoogleAIUsageProviderTests {
         // 直连那份是拿不到的备份值，用了本地这份就不该再出现它。
         let calls = await harness.transport.calls
         #expect(!calls.contains { $0.url.contains("retrieveUserQuotaSummary") })
+    }
+
+    @Test
+    func aLocalSessionStillWorksAfterSignOutRemovesTheLegacyTokenFile() async throws {
+        let harness = try await makeHarness(
+            localSummary: Data(quotaSummary.utf8),
+            localStatus: localUserStatus
+        )
+        try FileManager.default.removeItem(at: harness.credentialURL)
+
+        let snapshot = await harness.provider.fetchUsage(config: config, secrets: .empty)
+
+        #expect(snapshot.state == .ready)
+        #expect(snapshot.planName == "Google AI Pro")
+        #expect(snapshot.usages.map(\.used) == [60, 0, 0, 0])
+        let table = try #require(snapshot.detail?.tables.first)
+        #expect(table.rows.map(\.name) == ["Gemini 4 Argon (High)", "Claude Opus 5.5 (High)"])
+        #expect(table.rows.map { $0.cells.first } == ["100%", "80%"])
+        #expect(await harness.transport.calls.isEmpty, "the current local session needs no legacy OAuth token")
+    }
+
+    @Test
+    func aRejectedLegacyTokenCannotBlockTheCurrentLocalSession() async throws {
+        let harness = try await makeHarness(
+            localSummary: Data(quotaSummary.utf8),
+            localStatus: localUserStatus
+        )
+        await harness.transport.respond(
+            to: "\(codeAssistEndpoint)/v1internal:loadCodeAssist",
+            status: 401,
+            with: #"{"error":{"status":"UNAUTHENTICATED"}}"#
+        )
+
+        let snapshot = await harness.provider.fetchUsage(config: config, secrets: .empty)
+
+        #expect(snapshot.state == .ready)
+        #expect(snapshot.planName == "Google AI Pro")
+        #expect(await harness.transport.calls.isEmpty)
+    }
+
+    @Test(arguments: [nil, Data("not json".utf8), Data(#"{"userStatus":{}}"#.utf8)])
+    func localQuotaDoesNotDependOnOptionalUserStatus(localStatus: Data?) async throws {
+        let harness = try await makeHarness(localSummary: Data(quotaSummary.utf8), localStatus: localStatus)
+        try FileManager.default.removeItem(at: harness.credentialURL)
+
+        let snapshot = await harness.provider.fetchUsage(config: config, secrets: .empty)
+
+        #expect(snapshot.state == .ready)
+        #expect(snapshot.usages.count == 4)
+        #expect(snapshot.planName == nil)
+        #expect(snapshot.detail?.tables.isEmpty == true)
+        #expect(await harness.transport.calls.isEmpty)
+    }
+
+    @Test
+    func anInvalidLocalSummaryFallsBackToTheLegacyCloudSession() async throws {
+        let harness = try await makeHarness(localSummary: Data(#"{"response":{"hello":"world"}}"#.utf8))
+
+        let snapshot = await harness.provider.fetchUsage(config: config, secrets: .empty)
+
+        #expect(snapshot.state == .ready)
+        #expect(snapshot.planName == "Google AI Pro")
+        #expect(snapshot.usages.count == 4)
+        #expect(await harness.transport.calls.contains { $0.url.contains("retrieveUserQuotaSummary") })
     }
 
     @Test
