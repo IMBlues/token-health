@@ -3,9 +3,10 @@ import Foundation
 /// Reads the quota of the Google account signed in to Antigravity.
 ///
 /// Antigravity meters two pools per model group — a five-hour one and a weekly one — for the
-/// Gemini models and for the Claude and GPT ones it brokers. The running language server supplies
-/// the current account's quota and plan. Older installs also leave an OAuth token at
-/// `~/.gemini/jetski-standalone-oauth-token`, used only when the local server cannot answer.
+/// Gemini models and for the Claude and GPT ones it brokers. Newer Antigravity installs share a
+/// unified Keychain session with the official `agy` CLI (`agy usage --json`), while older desktop
+/// installs expose a local language server or legacy OAuth token at
+/// `~/.gemini/jetski-standalone-oauth-token`.
 ///
 /// All calls are read-only, and the app never writes Antigravity's credentials.
 struct GoogleAIUsageProvider: UsageProvider {
@@ -23,6 +24,8 @@ struct GoogleAIUsageProvider: UsageProvider {
         var localSession: @Sendable () -> AntigravityLocalQuota.Session?
         /// 本机那个服务用自签证书，得走单独放行回环地址的 session。
         var sendLocal: @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
+        /// 官方 `agy` CLI（`agy usage --json`）；返回 `nil` 表示本机未安装可信的 `agy`。
+        var cliUsage: @Sendable () async throws -> Data?
         var now: @Sendable () -> Date
         var send: @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
 
@@ -52,6 +55,7 @@ struct GoogleAIUsageProvider: UsageProvider {
                     }
                     return (data, http)
                 },
+                cliUsage: { try await AntigravityCLIQuota.liveSummary() },
                 now: { Date() },
                 send: { request in
                     let (data, response) = try await URLSession.shared.data(for: request)
@@ -106,12 +110,20 @@ struct GoogleAIUsageProvider: UsageProvider {
             let summary: Data
             let planName: String?
             let models: Data?
-            // Signing out removes the legacy token file; newer Antigravity logins need not
-            // recreate it. The running server already owns the current authenticated session.
+            let defaultStatusMessage: String
+            // Signing out removes the legacy token file; newer Antigravity logins use the unified
+            // Keychain session exposed through the official `agy` CLI (and older builds through
+            // the local language server).
             if let local = await localUsage() {
                 summary = local.summary
                 planName = local.planName
                 models = local.models
+                defaultStatusMessage = "Antigravity"
+            } else if let cliSummary = try await environment.cliUsage() {
+                summary = cliSummary
+                planName = nil
+                models = nil
+                defaultStatusMessage = "Antigravity CLI"
             } else {
                 let token = try await accessToken()
                 let context = try await codeAssistContext(token: token)
@@ -127,8 +139,14 @@ struct GoogleAIUsageProvider: UsageProvider {
                     token: token,
                     body: ["project": context.project].compactMapValues { $0 }
                 )
+                defaultStatusMessage = "Antigravity"
             }
-            let usages = try GoogleAIQuotaParser.summary(from: summary).usages
+            let now = environment.now()
+            let parsedSummary = try GoogleAIQuotaParser.summary(from: summary)
+            let enrichedSummary = models.map {
+                GoogleAIQuotaParser.supplement(summary: parsedSummary, withModels: $0, now: now)
+            } ?? parsedSummary
+            let usages = enrichedSummary.usages
             guard !usages.isEmpty else {
                 return failure(config: config, state: .unavailable, message: "Google AI reported no quota windows")
             }
@@ -139,10 +157,10 @@ struct GoogleAIUsageProvider: UsageProvider {
                 providerTitle: config.providerKind.title,
                 planName: planName,
                 usages: usages,
-                detail: GoogleAIUsageDetail.make(summary: summary, models: models, usages: usages),
+                detail: GoogleAIUsageDetail.make(summary: enrichedSummary, models: models, usages: usages),
                 state: .ready,
-                statusMessage: planName ?? "Antigravity",
-                updatedAt: environment.now()
+                statusMessage: planName ?? defaultStatusMessage,
+                updatedAt: now
             )
         } catch let error as GoogleAIError {
             return failure(config: config, state: error.state, message: error.message)

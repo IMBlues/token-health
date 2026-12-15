@@ -21,11 +21,21 @@ enum GoogleAIUsageDetail {
         usages: [TokenUsage],
         timeZone: TimeZone = .current
     ) -> UsageDetail? {
+        let parsed = summary.flatMap { try? GoogleAIQuotaParser.summary(from: $0) }
+        return make(summary: parsed, models: models, usages: usages, timeZone: timeZone)
+    }
+
+    static func make(
+        summary: GoogleAIQuotaSummary?,
+        models: Data?,
+        usages: [TokenUsage],
+        timeZone: TimeZone = .current
+    ) -> UsageDetail? {
         var detail = UsageDetail()
         detail.headline = headline(from: usages)
 
-        if let summary, let parsed = try? GoogleAIQuotaParser.summary(from: summary) {
-            detail.groups = resetGroups(from: parsed, timeZone: timeZone)
+        if let summary {
+            detail.groups = resetGroups(from: summary, timeZone: timeZone)
         }
         if let models {
             detail.tables = [modelTable(GoogleAIQuotaParser.models(from: models), timeZone: timeZone)].compactMap { $0 }
@@ -70,11 +80,13 @@ enum GoogleAIUsageDetail {
     }
 
     private static func modelTable(_ models: [GoogleAIModelQuota], timeZone: TimeZone) -> DetailTable? {
-        guard !models.isEmpty else {
+        var seen = Set<String>()
+        let uniqueModels = models.filter { seen.insert($0.displayName).inserted }
+        guard !uniqueModels.isEmpty else {
             return nil
         }
 
-        let shown = models.prefix(tableRowLimit)
+        let shown = uniqueModels.prefix(tableRowLimit)
         return DetailTable(
             title: "By model",
             columns: ["Model", "Used", "Resets"],
@@ -89,8 +101,8 @@ enum GoogleAIUsageDetail {
                     ]
                 )
             },
-            footnote: models.count > tableRowLimit
-                ? "+\(models.count - tableRowLimit) more models"
+            footnote: uniqueModels.count > tableRowLimit
+                ? "+\(uniqueModels.count - tableRowLimit) more models"
                 : nil
         )
     }

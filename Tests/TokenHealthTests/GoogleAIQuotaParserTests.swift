@@ -121,6 +121,68 @@ struct GoogleAIQuotaParserTests {
     }
 
     @Test
+    func aBucketWithResetTimeAndOmittedFractionMeansExhausted() throws {
+        // Proto3 JSON omits 0.0: a bucket with resetTime and no remainingFraction is 100% used.
+        let json = data(#"""
+        {"groups":[{"displayName":"Gemini Models","buckets":[
+          {"window":"weekly","resetTime":"2026-10-23T07:03:07Z"},
+          {"window":"5h","remainingFraction":0.5,"resetTime":"2026-10-16T12:03:07Z"}
+        ]}]}
+        """#)
+
+        let usages = try GoogleAIQuotaParser.summary(from: json).usages
+
+        #expect(usages.map(\.window) == [.week, .fiveHours])
+        #expect(usages.map(\.used) == [100, 50])
+    }
+
+    @Test
+    func supplementAddsMissingGeminiGroupFromModelsWithoutOverwritingSummary() throws {
+        let claudeOnly = try GoogleAIQuotaParser.summary(from: data(#"""
+        {"groups":[
+          {"displayName":"Claude and GPT models","buckets":[
+            {"window":"weekly","remainingFraction":0.72,"resetTime":"2026-12-07T03:14:46Z"},
+            {"window":"5h","remainingFraction":1}
+          ]}
+        ]}
+        """#))
+        let models = data(#"""
+        {"models":{
+          "gemini-3-flash":{"displayName":"Gemini 3 Flash",
+            "quotaInfo":{"remainingFraction":0.9558,"resetTime":"2026-12-01T11:12:10Z"}},
+          "gemini-4-hydrogen-sonar":{"quotaInfo":{"remainingFraction":0.9558,"resetTime":"2026-12-01T11:12:10Z"}},
+          "tab_flash_lite_preview":{"quotaInfo":{"remainingFraction":1}},
+          "claude-opus-5-5-high":{"displayName":"Claude Opus 5.5 (High)",
+            "quotaInfo":{"remainingFraction":0.5,"resetTime":"2026-12-01T12:08:05Z"}}
+        }}
+        """#)
+        let now = try #require(ISO8601DateFormatter().date(from: "2026-12-01T07:00:00Z"))
+
+        let supplemented = GoogleAIQuotaParser.supplement(summary: claudeOnly, withModels: models, now: now)
+
+        #expect(supplemented.groups.map(\.title) == ["Gemini Models", "Claude and GPT models"])
+        #expect(supplemented.usages.map(\.label) == ["Gemini 5h", "Claude & GPT Week", "Claude & GPT 5h"])
+        #expect(supplemented.usages.map(\.used) == [4, 28, 0])
+    }
+
+    @Test
+    func supplementClassifiesDistantResetAsWeekly() throws {
+        let empty = try GoogleAIQuotaParser.summary(from: data(#"{"groups":[]}"#))
+        let models = data(#"""
+        {"models":{
+          "gemini-4-hydrogen":{"displayName":"Gemini 4 Hydrogen",
+            "quotaInfo":{"remainingFraction":0.4,"resetTime":"2026-12-07T07:00:00Z"}}
+        }}
+        """#)
+        let now = try #require(ISO8601DateFormatter().date(from: "2026-12-01T07:00:00Z"))
+
+        let supplemented = GoogleAIQuotaParser.supplement(summary: empty, withModels: models, now: now)
+
+        #expect(supplemented.usages.map(\.label) == ["Gemini Week"])
+        #expect(supplemented.usages.map(\.used) == [60])
+    }
+
+    @Test
     func anUnknownWindowIsSkippedRatherThanGuessed() throws {
         let json = data(#"""
         {"groups":[{"displayName":"Gemini Models","buckets":[
@@ -243,12 +305,15 @@ struct GoogleAIQuotaParserTests {
         let json = data(#"""
         {"models":{
           "no-quota":{"displayName":"No Quota"},
+          "empty-quota":{"displayName":"Empty Quota","quotaInfo":{}},
+          "exhausted":{"displayName":"Exhausted","quotaInfo":{"resetTime":"2026-10-16T12:16:27Z"}},
           "with-quota":{"displayName":"With Quota","quotaInfo":{"remainingFraction":0.5}}
         }}
         """#)
 
         let models = GoogleAIQuotaParser.models(from: json)
 
-        #expect(models.map(\.displayName) == ["With Quota"])
+        #expect(models.map(\.displayName) == ["Exhausted", "With Quota"])
+        #expect(models.map(\.remainingFraction) == [0, 0.5])
     }
 }

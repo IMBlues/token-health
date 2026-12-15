@@ -771,7 +771,7 @@ struct SettingsView: View {
         case .codex:
             "Official Codex app"
         case .googleAI:
-            "Official Antigravity app"
+            "Official Antigravity CLI / app"
         case .openAI, .anthropic, .kimiCode, .zhipuCode, .deepSeek, .miniMax, .volcengineArk, .openCodeGo, .genericHTTP, .demo:
             provider.title
         }

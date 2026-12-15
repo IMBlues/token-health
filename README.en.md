@@ -38,7 +38,7 @@ Pin the accounts you check most to the menu bar, and you can see what's left wit
 | **MiniMax** | 5-hour and weekly quota, gifted video, credits, token breakdown |
 | **Volcengine Ark** | 5-hour, weekly, and monthly AFP usage |
 | **OpenCode Go** | 5-hour, weekly, and monthly dollar quota |
-| **Google AI** | 5-hour and weekly quota for the Gemini and the Claude/GPT model groups, with the session read from the local Antigravity install read-only. The menu bar draws only each group's 5-hour pool, plus the Argon pool on accounts that have one — three bars at most; the weekly pools and the per-model detail live in the card and the popover |
+| **Google AI** | 5-hour and weekly quota for the Gemini and Claude/GPT model groups, read via the official `agy` CLI (`agy usage --json`, sharing Antigravity's unified Keychain session) with fallback to legacy local Antigravity sessions. Both menu bar percentage mode and collapsed cards display Gemini and Claude & GPT in two separate columns (5h above Week) |
 | **Generic HTTP** | Your own JSON usage endpoint |
 | **Demo** | Safe fake data for trying out the UI |
 
@@ -96,7 +96,7 @@ Clicking a pinned item opens a detail popover, one level deeper than the card. O
 | **Cursor** | Token totals and a by-day trend, the spend split, per-model Grok bot usage |
 | **DeepSeek** | Balance and spend totals, a by-day trend, the token breakdown, by-model / by-key splits |
 | **OpenCode Go** | Requests / tokens / cost, a by-day cost trend, the input/output breakdown, a by-model split |
-| **Google AI** | When each model group's 5-hour and weekly pools reset, and how much of each model's quota has been used |
+| **Google AI** | 5-hour and weekly quota bars and reset times for each model group (plus per-model usage when backed by a legacy local session) |
 
 Every other account opens a small menu instead (unpin / settings / quit). The popover is display-only: no filtering, no date range, no drill-down. Numbers older than 5 minutes refresh once when you open it, there's a manual refresh in the top-right, and a failed fetch keeps the previous numbers and marks the error.
 

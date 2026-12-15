@@ -14,7 +14,7 @@ struct MenuBarItemLayout: Equatable {
     /// 状态项两侧留一点，避免图像贴着相邻项。
     static let statusItemPadding: CGFloat = 6
     static let percentageWidth: CGFloat = 23
-    static let percentageGap: CGFloat = 1
+    static let percentageGap: CGFloat = 2
     static let percentageIconSize: CGFloat = 10
     static let percentageIconGap: CGFloat = 1
     static let percentageRowHeight: CGFloat = 7
@@ -39,12 +39,14 @@ struct MenuBarItemLayout: Equatable {
         metrics: [MenuBarMetric],
         hasIcon: Bool,
         amountWidth: CGFloat,
-        displayStyle: MenuBarDisplayStyle = .bars
+        displayStyle: MenuBarDisplayStyle = .bars,
+        providerKind: ProviderKind? = nil
     ) -> MenuBarItemLayout {
         let amount = amountText(in: metrics)
         let isPercentage = displayStyle == .percentage && amount == nil
-        let metricCount = metrics.filter { if case .ratio = $0.shape { true } else { false } }.count
-        let percentageRows = min(max(metricCount, 1), percentageRowsPerColumn)
+        let quotaMetrics = metrics.filter { if case .ratio = $0.shape { true } else { false } }
+        let percentagePlan = percentagePositions(for: quotaMetrics, providerKind: providerKind)
+        let percentageRows = percentagePlan.rowCount
         let logoSize = isPercentage ? percentageIconSize : iconSize
         let iconWidth = hasIcon ? logoSize + (isPercentage ? percentageIconGap : iconGap) : 0
         let height = max(maxBarHeight + 2 * verticalPadding, isPercentage ? CGFloat(percentageRows) * percentageRowHeight : 0)
@@ -63,7 +65,7 @@ struct MenuBarItemLayout: Equatable {
             )
         }
 
-        var ratios = metrics.compactMap { metric -> Double? in
+        var ratios = quotaMetrics.compactMap { metric -> Double? in
             guard case let .ratio(value) = metric.shape else {
                 return nil
             }
@@ -75,16 +77,16 @@ struct MenuBarItemLayout: Equatable {
 
         if displayStyle == .percentage {
             let insetY = (height - CGFloat(percentageRows) * percentageRowHeight) / 2
-            let rects = ratios.indices.map { index in
+            let rects = percentagePlan.positions.map { position in
                 CGRect(
-                    x: iconWidth + CGFloat(index / percentageRowsPerColumn) * (percentageWidth + percentageGap),
-                    y: insetY + CGFloat(percentageRows - 1 - index % percentageRowsPerColumn) * percentageRowHeight,
+                    x: iconWidth + CGFloat(position.column) * (percentageWidth + percentageGap),
+                    y: insetY + CGFloat(percentageRows - 1 - position.row) * percentageRowHeight,
                     width: percentageWidth,
                     height: percentageRowHeight
                 )
             }
             return MenuBarItemLayout(
-                size: CGSize(width: rects.last!.maxX, height: height),
+                size: CGSize(width: rects.map(\.maxX).max() ?? iconWidth, height: height),
                 iconRect: iconRect,
                 tracks: [],
                 fills: [],
@@ -111,6 +113,51 @@ struct MenuBarItemLayout: Equatable {
             fills: fills,
             amountRect: nil
         )
+    }
+
+    /// Google AI 的百分比按模型组分列（左列 Gemini、右列 Claude & GPT，同组 5h 在上、Week 在下），
+    /// 避免 4 个窗口按通用的每列 3 行折成 3+1 把 Claude 的 5h 挤进 Gemini 那一列。
+    private static func percentagePositions(
+        for quotaMetrics: [MenuBarMetric],
+        providerKind: ProviderKind?
+    ) -> (positions: [(column: Int, row: Int)], rowCount: Int) {
+        guard !quotaMetrics.isEmpty else {
+            return ([(column: 0, row: 0)], 1)
+        }
+
+        if providerKind == .googleAI {
+            var groups: [[Int]] = []
+            var groupIndexByTitle: [String: Int] = [:]
+            for (index, metric) in quotaMetrics.enumerated() {
+                let title = GoogleAIQuotaSummary.groupTitle(inLabel: metric.label)
+                if let groupIndex = groupIndexByTitle[title] {
+                    groups[groupIndex].append(index)
+                } else {
+                    groupIndexByTitle[title] = groups.count
+                    groups.append([index])
+                }
+            }
+
+            var positions = Array(repeating: (column: 0, row: 0), count: quotaMetrics.count)
+            var nextColumn = 0
+            var maxRows = 1
+            for indices in groups {
+                for (offset, metricIndex) in indices.enumerated() {
+                    let subColumn = offset / percentageRowsPerColumn
+                    let row = offset % percentageRowsPerColumn
+                    positions[metricIndex] = (column: nextColumn + subColumn, row: row)
+                    maxRows = max(maxRows, row + 1)
+                }
+                nextColumn += (indices.count + percentageRowsPerColumn - 1) / percentageRowsPerColumn
+            }
+            return (positions, min(maxRows, percentageRowsPerColumn))
+        }
+
+        let rowCount = min(max(quotaMetrics.count, 1), percentageRowsPerColumn)
+        let positions = quotaMetrics.indices.map { index in
+            (column: index / percentageRowsPerColumn, row: index % percentageRowsPerColumn)
+        }
+        return (positions, rowCount)
     }
 
     /// 金额型内容只可能来自 DeepSeek，且一次只有一个。

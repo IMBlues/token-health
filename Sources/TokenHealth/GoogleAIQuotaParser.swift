@@ -56,8 +56,8 @@ struct GoogleAIQuotaSummary: Equatable, Sendable {
     }
 
     /// The server's own wording, and the short forms this app shows.
-    private static let geminiGroupServerTitle = "Gemini Models"
-    private static let thirdPartyGroupServerTitle = "Claude and GPT models"
+    static let geminiGroupServerTitle = "Gemini Models"
+    static let thirdPartyGroupServerTitle = "Claude and GPT models"
     static let geminiGroupTitle = "Gemini"
     static let thirdPartyGroupTitle = "Claude & GPT"
 
@@ -112,6 +112,80 @@ enum GoogleAIQuotaParser {
         return GoogleAIQuotaSummary(groups: groups)
     }
 
+    /// Supplements groups that `retrieveUserQuotaSummary` omitted by deriving each missing group's
+    /// active pool from `fetchAvailableModels`. Never overwrites or duplicates a group the summary
+    /// already reported.
+    static func supplement(
+        summary: GoogleAIQuotaSummary,
+        withModels modelsData: Data,
+        now: Date = Date()
+    ) -> GoogleAIQuotaSummary {
+        guard let root = try? JSONSerialization.jsonObject(with: modelsData) as? [String: Any],
+              let rawModels = root["models"] as? [String: Any] else {
+            return summary
+        }
+
+        let existingGroups = Set(summary.groups.map { GoogleAIQuotaSummary.shortTitle($0.title) })
+        var candidates: [String: [(fraction: Double, resetDate: Date?)]] = [:]
+
+        for (id, value) in rawModels {
+            guard let serverTitle = inferredGroupServerTitle(forModelID: id),
+                  !existingGroups.contains(GoogleAIQuotaSummary.shortTitle(serverTitle)),
+                  let entry = value as? [String: Any],
+                  let quota = entry["quotaInfo"] as? [String: Any],
+                  let parsed = remainingFractionAndReset(from: quota) else {
+                continue
+            }
+            candidates[serverTitle, default: []].append(parsed)
+        }
+
+        guard !candidates.isEmpty else {
+            return summary
+        }
+
+        var groups = summary.groups
+        for serverTitle in [
+            GoogleAIQuotaSummary.geminiGroupServerTitle,
+            GoogleAIQuotaSummary.thirdPartyGroupServerTitle
+        ] {
+            guard let items = candidates[serverTitle],
+                  let picked = items.min(by: { lhs, rhs in
+                      if lhs.fraction != rhs.fraction {
+                          return lhs.fraction < rhs.fraction
+                      }
+                      switch (lhs.resetDate, rhs.resetDate) {
+                      case let (left?, right?): return left < right
+                      case (_?, nil): return true
+                      default: return false
+                      }
+                  }) else {
+                continue
+            }
+            let window: UsageWindow = if let resetDate = picked.resetDate, resetDate.timeIntervalSince(now) > 12 * 3600 {
+                .week
+            } else {
+                .fiveHours
+            }
+            let group = GoogleAIQuotaSummary.Group(
+                title: serverTitle,
+                buckets: [
+                    GoogleAIQuotaSummary.Bucket(
+                        window: window,
+                        remainingFraction: picked.fraction,
+                        resetDate: picked.resetDate
+                    )
+                ]
+            )
+            if serverTitle == GoogleAIQuotaSummary.geminiGroupServerTitle {
+                groups.insert(group, at: 0)
+            } else {
+                groups.append(group)
+            }
+        }
+
+        return GoogleAIQuotaSummary(groups: groups)
+    }
+
     /// The catalogue, least quota left first: the popover's table is about what is about to run
     /// out, not about what Antigravity recommends. Models the catalogue does not describe — no
     /// display name, or no quota — are left out rather than shown as an opaque id.
@@ -129,14 +203,14 @@ enum GoogleAIQuotaParser {
                   let displayName = entry["displayName"] as? String,
                   !displayName.isEmpty,
                   let quota = entry["quotaInfo"] as? [String: Any],
-                  let fraction = doubleValue(quota["remainingFraction"]) else {
+                  let parsed = remainingFractionAndReset(from: quota) else {
                 return nil
             }
             return GoogleAIModelQuota(
                 id: id,
                 displayName: displayName,
-                remainingFraction: min(max(fraction, 0), 1),
-                resetDate: (quota["resetTime"] as? String).flatMap(parseDate)
+                remainingFraction: min(max(parsed.fraction, 0), 1),
+                resetDate: parsed.resetDate
             )
         }
 
@@ -171,16 +245,46 @@ enum GoogleAIQuotaParser {
         return order
     }
 
+    private static func inferredGroupServerTitle(forModelID id: String) -> String? {
+        let lowered = id.lowercased()
+        if lowered.hasPrefix("tab_") || lowered.contains("argon") {
+            return nil
+        }
+        if lowered.hasPrefix("gemini-") {
+            return GoogleAIQuotaSummary.geminiGroupServerTitle
+        }
+        if lowered.hasPrefix("claude-") || lowered.hasPrefix("gpt-") {
+            return GoogleAIQuotaSummary.thirdPartyGroupServerTitle
+        }
+        return nil
+    }
+
     private static func bucket(from raw: [String: Any]) -> GoogleAIQuotaSummary.Bucket? {
         guard let window = window(from: raw["window"] as? String),
-              let fraction = doubleValue(raw["remainingFraction"]) else {
+              let parsed = remainingFractionAndReset(from: raw) else {
             return nil
         }
         return GoogleAIQuotaSummary.Bucket(
             window: window,
-            remainingFraction: fraction,
-            resetDate: (raw["resetTime"] as? String).flatMap(parseDate)
+            remainingFraction: parsed.fraction,
+            resetDate: parsed.resetDate
         )
+    }
+
+    /// Proto3 JSON omits scalar `0`, so a quota entry with a `resetTime` but no
+    /// `remainingFraction` means 0% remaining (100% used). An entry with neither is skipped.
+    private static func remainingFractionAndReset(from raw: [String: Any]) -> (fraction: Double, resetDate: Date?)? {
+        let resetDate = (raw["resetTime"] as? String).flatMap(parseDate)
+        if let rawFraction = raw["remainingFraction"] {
+            guard let fraction = doubleValue(rawFraction) else {
+                return nil
+            }
+            return (fraction, resetDate)
+        }
+        guard let resetDate else {
+            return nil
+        }
+        return (0, resetDate)
     }
 
     /// Google's two rolling pools, by the names the summary uses for them. An unrecognised window

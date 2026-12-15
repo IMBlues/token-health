@@ -141,6 +141,56 @@ struct MenuBarDisplayStyleTests {
     }
 
     @Test
+    func googleAIPercentagesPlaceGeminiAndClaudeInSeparateColumns() {
+        let metrics = [
+            MenuBarMetric(label: "Gemini 5h", shape: .ratio(0.76), severity: 0.24),
+            MenuBarMetric(label: "Gemini Week", shape: .ratio(0.82), severity: 0.18),
+            MenuBarMetric(label: "Claude & GPT 5h", shape: .ratio(1), severity: 0),
+            MenuBarMetric(label: "Claude & GPT Week", shape: .ratio(0.5), severity: 0.5)
+        ]
+        let layout = MenuBarItemLayout.make(
+            metrics: metrics,
+            hasIcon: true,
+            amountWidth: 0,
+            displayStyle: .percentage,
+            providerKind: .googleAI
+        )
+
+        #expect(layout.percentageRects.count == 4)
+        // Column 1: Gemini 5h above Gemini Week.
+        #expect(layout.percentageRects[0].minX == layout.percentageRects[1].minX)
+        #expect(layout.percentageRects[0].minY >= layout.percentageRects[1].maxY)
+        // Column 2: Claude & GPT 5h above Claude & GPT Week.
+        #expect(layout.percentageRects[2].minX > layout.percentageRects[0].maxX)
+        #expect(layout.percentageRects[2].minX == layout.percentageRects[3].minX)
+        #expect(layout.percentageRects[2].minY == layout.percentageRects[0].minY)
+        #expect(layout.percentageRects[3].minY == layout.percentageRects[1].minY)
+        #expect(layout.size.height == MenuBarItemLayout.maxBarHeight + 2 * MenuBarItemLayout.verticalPadding)
+    }
+
+    @Test
+    func googleAIPercentagesDoNotMixGroupsWhenOneGroupHasOnlyOneWindow() {
+        let metrics = [
+            MenuBarMetric(label: "Gemini 5h", shape: .ratio(0.76), severity: 0.24),
+            MenuBarMetric(label: "Claude & GPT 5h", shape: .ratio(1), severity: 0),
+            MenuBarMetric(label: "Claude & GPT Week", shape: .ratio(0.5), severity: 0.5)
+        ]
+        let layout = MenuBarItemLayout.make(
+            metrics: metrics,
+            hasIcon: true,
+            amountWidth: 0,
+            displayStyle: .percentage,
+            providerKind: .googleAI
+        )
+
+        #expect(layout.percentageRects.count == 3)
+        #expect(layout.percentageRects[1].minX > layout.percentageRects[0].maxX)
+        #expect(layout.percentageRects[1].minX == layout.percentageRects[2].minX)
+        #expect(layout.percentageRects[1].minY == layout.percentageRects[0].minY)
+        #expect(layout.percentageRects[1].minY >= layout.percentageRects[2].maxY)
+    }
+
+    @Test
     func tighterStatusItemMarginsApplyOnlyToPercentages() {
         let metrics = [MenuBarMetric(label: "5h", shape: .ratio(0.18), severity: 0.18)]
         let percentage = MenuBarItemLayout.make(metrics: metrics, hasIcon: true, amountWidth: 0, displayStyle: .percentage)

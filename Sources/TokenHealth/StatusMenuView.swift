@@ -265,26 +265,44 @@ private struct UsageCard: View {
         }
     }
 
-    /// 一条额度一行放不下时折成两行两列。
-    ///
-    /// Google AI 的四条横跨两个模型组，四条并排时每列只有 ~75pt 宽，而「Claude & GPT 5h」要
-    /// 八十多点 —— 四列会被一起截成「Gemini…」「Claud…」，看起来像同一个东西重复了四遍。
-    /// 两列时标签完整，数字也还留在同一行。
+    /// 一条额度一行放不下时折成两列：Google AI 按模型组分列（左列 Gemini、右列 Claude & GPT，
+    /// 同组 5h 在上、Week 在下），与菜单栏的两列排布保持一致，同时每列标签不会被截断。
     @ViewBuilder
     private func compactMetricsLayout(_ usages: [TokenUsage]) -> some View {
         if config.providerKind == .googleAI {
+            let groupColumns = googleAIGroupColumns(usages)
             LazyVGrid(
                 columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)],
                 alignment: .leading,
-                spacing: 8
+                spacing: 10
             ) {
-                compactMetricCells(usages)
+                ForEach(Array(groupColumns.enumerated()), id: \.offset) { _, columnUsages in
+                    VStack(alignment: .leading, spacing: 8) {
+                        compactMetricCells(columnUsages)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
         } else {
             HStack(alignment: .top, spacing: 10) {
                 compactMetricCells(usages)
             }
         }
+    }
+
+    private func googleAIGroupColumns(_ usages: [TokenUsage]) -> [[TokenUsage]] {
+        var columns: [[TokenUsage]] = []
+        var columnIndexByGroup: [String: Int] = [:]
+        for usage in usages {
+            let group = GoogleAIQuotaSummary.groupTitle(inLabel: usage.label ?? usage.window.title)
+            if let index = columnIndexByGroup[group] {
+                columns[index].append(usage)
+            } else {
+                columnIndexByGroup[group] = columns.count
+                columns.append([usage])
+            }
+        }
+        return columns
     }
 
     @ViewBuilder

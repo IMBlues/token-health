@@ -179,33 +179,37 @@ struct UsageMetricSelectionTests {
     }
 
     @Test
-    func googleAIMenuBarShowsOnlyTheFiveHourWindows() {
-        // 菜单栏是「抬眼就懂」的地方，五六根长得差不多的条子只会互相淹没。周额度留给卡片和浮层。
+    func googleAIMenuBarIncludesBothFiveHourAndWeeklyWindows() {
+        // 菜单栏同时展示 5h 和 Week，按模型组排在一起，只看 5h 不够反映周额度消耗。
         let metrics = UsageMetricSelection.menuBarMetrics(from: googleAIUsages(), kind: .googleAI)
 
-        #expect(metrics.map(\.label) == ["Gemini 5h", "Claude & GPT 5h"])
+        #expect(metrics.map(\.label) == ["Gemini 5h", "Gemini Week", "Claude & GPT 5h", "Claude & GPT Week"])
     }
 
     @Test
-    func googleAIMenuBarAddsTheArgonPoolWhenThereIsOne() {
+    func googleAIMenuBarKeepsTheArgonPoolAlongsideFiveHourAndWeeklyWindows() {
         let usages = googleAIUsages() + [argonUsage()]
 
         let metrics = UsageMetricSelection.menuBarMetrics(from: usages, kind: .googleAI)
 
-        #expect(metrics.map(\.label) == ["Gemini 5h", "Claude & GPT 5h", "Gemini 4 Argon Week"])
+        #expect(
+            metrics.map(\.label) == [
+                "Gemini 5h", "Gemini Week", "Claude & GPT 5h", "Claude & GPT Week", "Gemini 4 Argon Week"
+            ]
+        )
     }
 
     @Test
-    func googleAIMenuBarStopsAtThreeBars() {
-        // 「最多三根」是这里的硬约束，不是巧合：以后多出一个池也不该把菜单栏挤满。
-        let usages = googleAIUsages() + [argonUsage()] + [
-            TokenUsage(window: .fiveHours, label: "Gemma 5h", used: 10, limit: 100, unit: "%")
+    func googleAIMenuBarShowsWeeklyEvenWhenOnlyOneGroupIsReturned() {
+        // Cloud Code 仅返回 Claude & GPT 一组时，菜单栏也必须带上周额度，而不是只剩一条 5h。
+        let usages = [
+            TokenUsage(window: .week, label: "Claude & GPT Week", used: 28, limit: 100, unit: "%"),
+            TokenUsage(window: .fiveHours, label: "Claude & GPT 5h", used: 0, limit: 100, unit: "%")
         ]
 
         let metrics = UsageMetricSelection.menuBarMetrics(from: usages, kind: .googleAI)
 
-        #expect(metrics.count == UsageMetricSelection.menuBarMetricLimit)
-        #expect(UsageMetricSelection.menuBarMetricLimit == 3)
+        #expect(metrics.map(\.label) == ["Claude & GPT 5h", "Claude & GPT Week"])
     }
 
     @Test

@@ -150,7 +150,8 @@ struct GoogleAIUsageProviderTests {
         now: Date? = ISO8601DateFormatter().date(from: "2026-10-16T07:00:00Z"),
         acceptClients: [(clientID: String, secret: String, accessToken: String)] = [],
         localSummary: Data? = nil,
-        localStatus: Data? = nil
+        localStatus: Data? = nil,
+        cliUsage: (@Sendable () async throws -> Data?)? = nil
     ) async throws -> (provider: GoogleAIUsageProvider, transport: StubTransport, credentialURL: URL) {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("google-ai-\(UUID().uuidString)")
@@ -207,6 +208,7 @@ struct GoogleAIUsageProviderTests {
                     )!
                 )
             },
+            cliUsage: cliUsage ?? { nil },
             now: { clock },
             send: { try await transport.send($0) }
         )
@@ -407,10 +409,87 @@ struct GoogleAIUsageProviderTests {
 
         #expect(snapshot.state == .ready, "Live Google AI status: \(snapshot.statusMessage)")
         #expect(!snapshot.usages.isEmpty)
-        #expect(snapshot.planName != nil)
         #expect(snapshot.detail?.headline.isEmpty == false)
-        #expect(snapshot.detail?.tables.isEmpty == false)
-        print("Google AI live: plan=\(snapshot.planName ?? "nil"), windows=\(snapshot.usages.count), modelRows=\(snapshot.detail?.tables.first?.rows.count ?? 0)")
+        #expect(snapshot.detail?.groups.isEmpty == false)
+        print(
+            "Google AI live: status=\(snapshot.statusMessage), plan=\(snapshot.planName ?? "nil"), "
+                + "windows=\(snapshot.usages.count), groups=\(snapshot.detail?.groups.count ?? 0), "
+                + "modelRows=\(snapshot.detail?.tables.first?.rows.count ?? 0)"
+        )
+    }
+
+    @Test
+    func officialCLISuppliesQuotaWithoutLegacyTokenFileOrLocalServer() async throws {
+        let cliEnvelope = Data(#"""
+        {
+          "status": "SUCCESS",
+          "command": {
+            "name": "usage",
+            "data": {
+              "groups": [
+                {
+                  "name": "Gemini Models",
+                  "buckets": [
+                    { "window": "weekly", "remaining_fraction": 0.82, "reset_time": "2026-12-21T17:53:11Z" },
+                    { "window": "5h", "remaining_fraction": 0.76, "reset_time": "2026-12-15T13:04:03Z" }
+                  ]
+                },
+                {
+                  "name": "Claude and GPT models",
+                  "buckets": [
+                    { "window": "weekly", "remaining_fraction": 0.5, "reset_time": "2026-12-18T08:29:34Z" },
+                    { "window": "5h", "remaining_fraction": 1 }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+        """#.utf8)
+        let harness = try await makeHarness(
+            cliUsage: { try AntigravityCLIQuota.unwrap(cliEnvelope) }
+        )
+        try FileManager.default.removeItem(at: harness.credentialURL)
+
+        let snapshot = await harness.provider.fetchUsage(config: config, secrets: .empty)
+
+        #expect(snapshot.state == .ready)
+        #expect(snapshot.statusMessage == "Antigravity CLI")
+        #expect(snapshot.usages.map(\.label) == [
+            "Gemini Week", "Gemini 5h", "Claude & GPT Week", "Claude & GPT 5h"
+        ])
+        #expect(snapshot.usages.map(\.used) == [18, 24, 50, 0])
+        let detail = try #require(snapshot.detail)
+        #expect(detail.headline.map(\.label) == ["Gemini 5h", "Gemini Week", "Claude & GPT 5h", "Claude & GPT Week"])
+        #expect(detail.groups.map(\.title) == ["Gemini", "Claude & GPT"])
+        #expect(await harness.transport.calls.isEmpty)
+    }
+
+    @Test
+    func officialCLISignInFailureAsksUserToLogInInsteadOfUsingStaleTokenFile() async throws {
+        let harness = try await makeHarness(
+            cliUsage: { throw GoogleAIError.notLoggedIn }
+        )
+
+        let snapshot = await harness.provider.fetchUsage(config: config, secrets: .empty)
+
+        #expect(snapshot.state == .needsConfiguration)
+        #expect(snapshot.statusMessage == "Log in with Antigravity")
+        #expect(await harness.transport.calls.isEmpty)
+    }
+
+    @Test
+    func officialCLITransportFailureIsSurfacedAsUnavailable() async throws {
+        let harness = try await makeHarness(
+            cliUsage: { throw GoogleAIError.transport("Antigravity CLI timed out") }
+        )
+        try FileManager.default.removeItem(at: harness.credentialURL)
+
+        let snapshot = await harness.provider.fetchUsage(config: config, secrets: .empty)
+
+        #expect(snapshot.state == .unavailable)
+        #expect(snapshot.statusMessage == "Antigravity CLI timed out")
+        #expect(await harness.transport.calls.isEmpty)
     }
 
     @Test
@@ -564,6 +643,51 @@ struct GoogleAIUsageProviderTests {
         #expect(table.title == "By model")
         #expect(table.rows.map(\.name) == ["Claude Opus 5.5 (High)", "Gemini 3.6 Flash (High)"])
         #expect(table.rows.first?.cells.first == "80%")
+    }
+
+    @Test
+    func aModelTableDeduplicatesAliasedDisplayNames() throws {
+        let aliasedModels = Data(#"""
+        {"models":{
+          "gemini-2.5-flash":{"displayName":"Gemini 3.5 Flash Lite","quotaInfo":{"remainingFraction":0.96,"resetTime":"2026-12-01T11:12:10Z"}},
+          "gemini-2.5-flash-lite":{"displayName":"Gemini 3.5 Flash Lite","quotaInfo":{"remainingFraction":0.96,"resetTime":"2026-12-01T11:12:10Z"}},
+          "gemini-3.5-flash-lite":{"displayName":"Gemini 3.5 Flash Lite","quotaInfo":{"remainingFraction":0.96,"resetTime":"2026-12-01T11:12:10Z"}},
+          "claude-opus-5-5-high":{"displayName":"Claude Opus 5.5 (High)","quotaInfo":{"remainingFraction":1,"resetTime":"2026-12-01T12:08:05Z"}}
+        }}
+        """#.utf8)
+
+        let detail = try #require(
+            GoogleAIUsageDetail.make(summary: Data(quotaSummary.utf8), models: aliasedModels, usages: stubSnapshotUsages())
+        )
+        let table = try #require(detail.tables.first)
+
+        #expect(table.rows.map(\.name) == ["Gemini 3.5 Flash Lite", "Claude Opus 5.5 (High)"])
+        #expect(Set(table.rows.map(\.name)).count == table.rows.count)
+    }
+
+    @Test
+    func aCloudSummaryMissingGeminiIsSupplementedFromAvailableModels() async throws {
+        let harness = try await makeHarness()
+        await harness.transport.respond(
+            to: "\(codeAssistEndpoint)/v1internal:retrieveUserQuotaSummary",
+            with: #"""
+            {"groups":[
+              {"displayName":"Claude and GPT models","buckets":[
+                {"window":"weekly","resetTime":"2026-10-23T07:03:07Z","remainingFraction":0.72},
+                {"window":"5h","resetTime":"2026-10-16T12:03:07Z","remainingFraction":1}
+              ]}
+            ]}
+            """#
+        )
+
+        let snapshot = await harness.provider.fetchUsage(config: config, secrets: .empty)
+
+        #expect(snapshot.state == .ready)
+        #expect(snapshot.usages.map(\.label) == ["Gemini 5h", "Claude & GPT Week", "Claude & GPT 5h"])
+        #expect(snapshot.usages.map(\.used) == [40, 28, 0])
+        let detail = try #require(snapshot.detail)
+        #expect(detail.headline.map(\.label) == ["Gemini 5h", "Claude & GPT 5h", "Claude & GPT Week"])
+        #expect(detail.groups.map(\.title) == ["Gemini", "Claude & GPT"])
     }
 
     @Test

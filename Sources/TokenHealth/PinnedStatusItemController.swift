@@ -174,7 +174,8 @@ final class PinnedStatusItemController: NSObject {
             metrics: presentation.metrics,
             hasIcon: true,
             amountWidth: MenuBarItemRenderer.amountWidth(for: presentation.metrics),
-            displayStyle: presentation.displayStyle
+            displayStyle: presentation.displayStyle,
+            providerKind: presentation.providerKind
         )
         let image = MenuBarItemRenderer.image(
             layout: layout,

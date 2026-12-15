@@ -26,7 +26,7 @@ echo "==> Mounted at: $MOUNT"
 
 trap 'hdiutil detach "$MOUNT" >/dev/null 2>&1 || true' EXIT
 
-echo "==> Replacing $APP_PATH…"
+echo "==> Replacing ${APP_PATH}…"
 rm -rf "$APP_PATH"
 cp -R "$MOUNT/Token Health.app" "$APP_PATH"
 chown -R "$(whoami):staff" "$APP_PATH" 2>/dev/null || true

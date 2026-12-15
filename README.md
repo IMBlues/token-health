@@ -39,7 +39,7 @@ Token Health 读取官方用量，压成几张清爽的小卡片。不开代理�
 | **MiniMax** | 5 小时、周额度、视频赠送、积分、token 明细 |
 | **Volcengine Ark** | 5 小时、周、月 AFP 用量 |
 | **OpenCode Go** | 5 小时、周、月美元额度 |
-| **Google AI** | Gemini 与 Claude/GPT 两个模型组的 5 小时与周额度，会话从本机 Antigravity 只读读取。菜单栏只画各组的 5 小时那根（账号若有 Argon 池则再加一根，最多三根），周额度与按模型明细留在卡片和浮层里 |
+| **Google AI** | Gemini 与 Claude/GPT 两个模型组的 5 小时与周额度；优先通过官方 `agy` CLI（`agy usage --json`，复用 Antigravity 统一 Keychain 登录态）读取，兼容旧版桌面端会话。菜单栏百分比模式与折叠卡片均按 Gemini / Claude & GPT 分两列展示 5 小时和周额度 |
 | **Generic HTTP** | 自定义 JSON 用量接口 |
 | **Demo** | 用来试 UI 的安全假数据 |
 
@@ -97,7 +97,7 @@ bash scripts/install-release.sh
 | **Cursor** | Token 汇总与每日趋势、花费拆分、Grok bot 按模型用量 |
 | **DeepSeek** | 余额与花费汇总、按天趋势、token 构成、按模型 / 按 key 拆分 |
 | **OpenCode Go** | 请求数 / token / 花费、每日花费趋势、输入输出构成、按模型拆分 |
-| **Google AI** | 两个模型组各自的 5 小时 / 周重置时刻，以及每个模型的已用比例 |
+| **Google AI** | 两个模型组各自的 5 小时 / 周额度条与重置时刻（兼容旧版会话时另附按模型已用比例） |
 
 其余账号点开是一个小菜单（取消钉住 / 设置 / 退出）。浮层只做展示 —— 没有筛选、没有日期范围、不能下钻；数字超过 5 分钟会在打开时自动刷新一次，右上角也能手动刷新，取数失败就保留上一次的数字并标出错误。
 
